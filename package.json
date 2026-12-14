@@ -1,0 +1,64 @@
+{
+  "name": "devstrace",
+  "version": "0.1.0",
+  "description": "Deterministic behavioral diff, auth-boundary, side-effect trace, and guard-mutation proof gate for AI-generated PRs",
+  "type": "module",
+  "main": "./dist/verify.js",
+  "types": "./dist/verify.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/verify.d.ts",
+      "default": "./dist/verify.js"
+    },
+    "./trace-hook": {
+      "types": "./dist/trace-hook.d.ts",
+      "default": "./dist/trace-hook.js"
+    }
+  },
+  "bin": {
+    "devstrace": "./dist/cli.js",
+    "devstrace-mcp": "./dist/mcp.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+  },
+  "keywords": [
+    "mcp-server",
+    "ai-agents",
+    "verification",
+    "oxc",
+    "vitest",
+    "static-analysis",
+    "security"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "peerDependencies": {
+    "vitest": "^2.0.0 || ^3.0.0"
+  },
+  "peerDependenciesMeta": {
+    "vitest": {
+      "optional": true
+    }
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "oxc-parser": "^0.72.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  }
+}

@@ -1,0 +1,71 @@
+name: DevsTrace Behavioral Verification
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Enable below when generating signed Sigstore/in-toto receipts:
+      # id-token: write
+      # attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Required so base commit history is available for diffing
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - run: npm ci
+      - run: npm run build
+
+      - name: Run DevsTrace Behavioral Verification
+        id: devstrace
+        run: |
+          set +e
+          node dist/cli.js check --base "${{ github.event.pull_request.base.sha }}" --json > verification-receipt.json
+          STATUS=$?
+          echo "exit_code=$STATUS" >> "$GITHUB_OUTPUT"
+          node -e '
+            const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync("verification-receipt.json", "utf8"));
+            if (r.summary) {
+              const md = [
+                `## DevsTrace Behavioral Receipt — ${r.passed ? "PASSED" : "BLOCKED"}`,
+                `- Critical Findings: ${r.summary.criticalFindings} | Warnings: ${r.summary.warnings}`,
+                `- Guard Mutations: ${r.summary.mutantsKilled}/${r.summary.mutantsTested} killed (${r.summary.mutantsSurvived} survived)`,
+                `- Receipt SHA-256: \`${r.receiptSha256 || "n/a"}\``,
+              ].join("\n");
+              fs.writeFileSync("verification-receipt.md", md);
+              if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md + "\n");
+            }
+          '
+          exit 0
+
+      - name: Upload Receipt Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: devstrace-receipt
+          path: |
+            verification-receipt.json
+            verification-receipt.md
+
+      # Optional: Cryptographically sign receipt with Sigstore + in-toto custom predicate
+      # - name: Attest Verification Receipt
+      #   if: always() && steps.devstrace.outputs.exit_code == '0'
+      #   uses: actions/attest@v4
+      #   with:
+      #     subject-path: 'verification-receipt.json'
+      #     predicate-type: 'https://devstrace.dev/verification-receipt/v1'
+      #     predicate-path: 'verification-receipt.json'
+
+      - name: Enforce Verification Gate
+        if: steps.devstrace.outputs.exit_code != '0'
+        run: exit 1
