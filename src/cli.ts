@@ -2,8 +2,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getRepoRoot, resolveDefaultBaseRef, runGit } from './git.js';
-import { resolveVitestEntry } from './mutator.js';
-import { formatMarkdownReceipt } from './receipt.js';
+import { detectTestRunner } from './mutator.js';
+import { formatMarkdownReceipt, verifyReceiptDigest } from './receipt.js';
+import type { VerificationReceipt } from './types.js';
 import { verifyDiff } from './verify.js';
 
 const VERSION = '0.1.0';
@@ -12,8 +13,9 @@ function printHelp(): void {
   console.log(`devstrace v${VERSION}
 
 Usage:
-  devstrace check [options]   Verify behavioral diff, auth boundaries, traces, and guard tests
-  devstrace doctor [options]  Check git, Node, shallow-clone, and Vitest readiness
+  devstrace check [options]               Verify behavioral diff, auth boundaries, traces, and guard tests
+  devstrace verify-receipt <file.json>    Verify SHA-256 integrity of a generated VerificationReceipt JSON
+  devstrace doctor [options]              Check git, Node, shallow-clone, and test runner readiness
 
 Options:
   --base <ref>       Base git ref or SHA (auto-detected if omitted)
@@ -27,7 +29,8 @@ Options:
 }
 
 export interface ParsedCliArgs {
-  command: 'check' | 'doctor' | 'help' | 'version';
+  command: 'check' | 'doctor' | 'verify-receipt' | 'help' | 'version';
+  targetFile?: string;
   baseRef?: string;
   headRef?: string;
   cwd: string;
@@ -39,13 +42,21 @@ export interface ParsedCliArgs {
 export function parseArgs(argv: string[]): ParsedCliArgs {
   const args = argv.slice(2);
   let command: ParsedCliArgs['command'] = 'check';
+  let targetFile: string | undefined;
   let idx = 0;
 
   if (args[0] && !args[0].startsWith('-')) {
     const cmd = args[0];
-    if (cmd === 'check' || cmd === 'doctor' || cmd === 'help') {
+    if (cmd === 'check' || cmd === 'doctor' || cmd === 'help' || cmd === 'verify-receipt') {
       command = cmd;
       idx = 1;
+      if (cmd === 'verify-receipt') {
+        targetFile = args[1];
+        if (!targetFile || targetFile.startsWith('-')) {
+          throw new Error('Missing <file.json> argument for "verify-receipt".');
+        }
+        idx = 2;
+      }
     } else {
       throw new Error(`Unknown command: "${cmd}". Run "devstrace --help" for usage.`);
     }
@@ -76,7 +87,7 @@ export function parseArgs(argv: string[]): ParsedCliArgs {
     }
   }
 
-  return { command, baseRef, headRef, cwd, json, skipTraces, skipMutations };
+  return { command, targetFile, baseRef, headRef, cwd, json, skipTraces, skipMutations };
 }
 
 async function runDoctor(cwd: string): Promise<number> {
@@ -94,8 +105,8 @@ async function runDoctor(cwd: string): Promise<number> {
     // missing git or not in repo
   }
 
-  const vitestDetected = resolveVitestEntry(cwd) !== null;
-  const ok = gitVersion !== 'missing' && inGitRepo && !isShallow && vitestDetected;
+  const runner = detectTestRunner(cwd);
+  const ok = gitVersion !== 'missing' && inGitRepo && !isShallow && runner !== null;
 
   console.log(
     JSON.stringify(
@@ -106,7 +117,7 @@ async function runDoctor(cwd: string): Promise<number> {
         gitVersion,
         inGitRepo,
         isShallowClone: isShallow,
-        vitestDetected,
+        testRunner: runner ? runner.kind : 'none',
       },
       null,
       2
@@ -135,6 +146,13 @@ async function main(): Promise<void> {
   }
   if (opts.command === 'doctor') {
     process.exit(await runDoctor(opts.cwd));
+  }
+  if (opts.command === 'verify-receipt') {
+    const raw = fs.readFileSync(path.resolve(opts.targetFile!), 'utf8');
+    const parsed = JSON.parse(raw) as VerificationReceipt;
+    const valid = verifyReceiptDigest(parsed);
+    console.log(JSON.stringify({ valid, receiptSha256: parsed.receiptSha256 ?? null }, null, 2));
+    process.exit(valid ? 0 : 1);
   }
 
   try {

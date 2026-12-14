@@ -110,8 +110,22 @@ export function compareTraces(
 }
 
 /**
- * Assemble the final structured VerificationReceipt JSON with deterministic SHA-256 provenance digest.
+ * Compute canonical SHA-256 provenance digest for a VerificationReceipt.
  */
+export function computeReceiptSha256(receipt: VerificationReceipt): string {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ ...receipt, receiptSha256: undefined, timingsMs: undefined, generatedAt: undefined }))
+    .digest('hex');
+}
+
+/**
+ * Verify that a VerificationReceipt's SHA-256 digest matches its payload.
+ */
+export function verifyReceiptDigest(receipt: VerificationReceipt): boolean {
+  if (!receipt.receiptSha256) return false;
+  return computeReceiptSha256(receipt) === receipt.receiptSha256;
+}
 export function buildReceipt(params: {
   baseRef: string;
   headRef: string;
@@ -182,10 +196,7 @@ export function buildReceipt(params: {
     generatedAt: new Date().toISOString(),
   };
 
-  receiptBody.receiptSha256 = crypto
-    .createHash('sha256')
-    .update(JSON.stringify({ ...receiptBody, timingsMs: undefined, generatedAt: undefined }))
-    .digest('hex');
+  receiptBody.receiptSha256 = computeReceiptSha256(receiptBody);
 
   return receiptBody;
 }

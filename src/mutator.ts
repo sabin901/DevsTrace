@@ -15,29 +15,63 @@ export interface TestRunOutcome {
 }
 
 export type AsyncTestRunnerFn = (cwd: string, changedFiles: string[]) => Promise<TestRunOutcome>;
+export type DetectedRunner = { kind: 'vitest' | 'jest'; entry: string } | { kind: 'node-test' } | null;
 
-/**
- * Walk upward from `startDir` to find `vitest/vitest.mjs` (supports hoisted monorepos & Windows).
- */
-export function resolveVitestEntry(startDir: string): string | null {
+function resolvePkgSubpathUpward(startDir: string, subpath: string): string | null {
   let dir = path.resolve(startDir);
   while (true) {
     const pkgPath = path.join(dir, 'package.json');
     if (fs.existsSync(pkgPath)) {
       try {
-        const req = createRequire(pkgPath);
-        return req.resolve('vitest/vitest.mjs');
+        return createRequire(pkgPath).resolve(subpath);
       } catch {
         // continue upward
       }
     }
-    const direct = path.join(dir, 'node_modules', 'vitest', 'vitest.mjs');
-    if (fs.existsSync(direct)) return direct;
-
     const parent = path.dirname(dir);
     if (parent === dir) return null;
     dir = parent;
   }
+}
+
+/**
+ * Walk upward from `startDir` to find `vitest/vitest.mjs`.
+ */
+export function resolveVitestEntry(startDir: string): string | null {
+  const resolved = resolvePkgSubpathUpward(startDir, 'vitest/vitest.mjs');
+  if (resolved) return resolved;
+  let dir = path.resolve(startDir);
+  while (true) {
+    const direct = path.join(dir, 'node_modules', 'vitest', 'vitest.mjs');
+    if (fs.existsSync(direct)) return direct;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+/**
+ * Auto-detect supported test runner (`vitest`, `jest`, or `node --test`).
+ */
+export function detectTestRunner(startDir: string): DetectedRunner {
+  const vitestEntry = resolveVitestEntry(startDir);
+  if (vitestEntry) return { kind: 'vitest', entry: vitestEntry };
+
+  const jestEntry = resolvePkgSubpathUpward(startDir, 'jest/bin/jest.js');
+  if (jestEntry) return { kind: 'jest', entry: jestEntry };
+
+  const pkgPath = path.join(startDir, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { scripts?: { test?: string } };
+      if (pkg.scripts?.test && /node\s+--test/.test(pkg.scripts.test)) {
+        return { kind: 'node-test' };
+      }
+    } catch {
+      // ignore invalid package.json
+    }
+  }
+  return null;
 }
 
 /**
@@ -55,7 +89,7 @@ export function findNearestNodeModules(startDir: string): string | null {
 }
 
 /**
- * Run Vitest related tests using Node directly (safe on Windows, macOS, Linux without shell shims).
+ * Run related tests for the detected runner (`vitest`, `jest`, or `node --test`) via Node directly.
  */
 export async function runVitestRelated(
   cwd: string,
@@ -63,32 +97,37 @@ export async function runVitestRelated(
   timeoutMs = 30_000
 ): Promise<TestRunOutcome> {
   const start = Date.now();
-  const vitestEntry = resolveVitestEntry(cwd);
-  if (!vitestEntry) {
+  const runner = detectTestRunner(cwd);
+  if (!runner) {
     return {
       status: 'error',
       durationMs: Date.now() - start,
-      reason: 'Vitest not found in node_modules (monorepo or local).',
+      reason: 'No supported test runner (vitest, jest, or node --test) detected.',
     };
   }
 
+  let args: string[];
+  if (runner.kind === 'vitest') {
+    args = [runner.entry, 'related', '--run', '--passWithNoTests', ...changedFiles];
+  } else if (runner.kind === 'jest') {
+    args = [runner.entry, '--findRelatedTests', '--passWithNoTests', ...changedFiles];
+  } else {
+    args = ['--test'];
+  }
+
   try {
-    await execFileAsync(
-      process.execPath,
-      [vitestEntry, 'related', '--run', '--passWithNoTests', ...changedFiles],
-      {
-        cwd,
-        env: cleanGitEnv(process.env),
-        timeout: timeoutMs,
-        maxBuffer: 16 * 1024 * 1024,
-      }
-    );
+    await execFileAsync(process.execPath, args, {
+      cwd,
+      env: cleanGitEnv(process.env),
+      timeout: timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+    });
     return { status: 'passed', durationMs: Date.now() - start };
   } catch (err: unknown) {
     const e = err as { code?: string | number; killed?: boolean; signal?: string; stderr?: string; message?: string };
     const durationMs = Date.now() - start;
     if (e.killed || e.signal === 'SIGTERM') {
-      return { status: 'timeout', durationMs, reason: `Vitest timed out after ${timeoutMs}ms` };
+      return { status: 'timeout', durationMs, reason: `Test runner timed out after ${timeoutMs}ms` };
     }
     if (typeof e.code === 'number' && e.code !== 0) {
       return { status: 'failed', durationMs };
@@ -96,7 +135,7 @@ export async function runVitestRelated(
     return {
       status: 'error',
       durationMs,
-      reason: e.stderr?.trim() || e.message || 'Unknown Vitest execution error',
+      reason: e.stderr?.trim() || e.message || 'Unknown test runner execution error',
     };
   }
 }
@@ -107,17 +146,21 @@ export function applySpanPatch(source: string, target: MutationTarget): string {
 
 /**
  * Run targeted guard/boundary mutations safely inside an isolated workspace directory (`isolatedCwd`),
- * verifying an unmutated baseline first so broken test suites never count as killed mutants.
+ * verifying an unmutated baseline first and capping execution at `maxMutants`.
  */
 export async function runTargetedMutations(
   isolatedCwd: string,
   targets: MutationTarget[],
-  runTests: AsyncTestRunnerFn = runVitestRelated
-): Promise<{ results: MutationResult[]; baselineError?: string }> {
-  if (targets.length === 0) return { results: [] };
+  runTests: AsyncTestRunnerFn = runVitestRelated,
+  maxMutants = 25
+): Promise<{ results: MutationResult[]; baselineError?: string; skippedCount: number }> {
+  if (targets.length === 0) return { results: [], skippedCount: 0 };
 
-  const uniqueFiles = Array.from(new Set(targets.map((t) => t.file)));
+  const activeTargets = targets.slice(0, maxMutants);
+  const overflowTargets = targets.slice(maxMutants);
+  const uniqueFiles = Array.from(new Set(activeTargets.map((t) => t.file)));
   const baseline = await runTests(isolatedCwd, uniqueFiles);
+
   if (baseline.status !== 'passed') {
     const reason =
       baseline.status === 'failed'
@@ -125,7 +168,8 @@ export async function runTargetedMutations(
         : baseline.reason ?? `Baseline test run ${baseline.status}`;
     return {
       baselineError: reason,
-      results: targets.map((target) => ({
+      skippedCount: overflowTargets.length,
+      results: activeTargets.map((target) => ({
         target,
         status: 'error',
         durationMs: 0,
@@ -136,7 +180,7 @@ export async function runTargetedMutations(
 
   const results: MutationResult[] = [];
   const targetsByFile = new Map<string, MutationTarget[]>();
-  for (const t of targets) {
+  for (const t of activeTargets) {
     const list = targetsByFile.get(t.file) ?? [];
     list.push(t);
     targetsByFile.set(t.file, list);
@@ -178,5 +222,14 @@ export async function runTargetedMutations(
     }
   }
 
-  return { results };
+  for (const skipped of overflowTargets) {
+    results.push({
+      target: skipped,
+      status: 'skipped',
+      durationMs: 0,
+      reason: `Exceeded maxMutants budget (${maxMutants})`,
+    });
+  }
+
+  return { results, skippedCount: overflowTargets.length };
 }

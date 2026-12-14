@@ -16,6 +16,7 @@ import {
   assertGitRefExists,
 } from './git.js';
 import { findNearestNodeModules, resolveVitestEntry, runTargetedMutations } from './mutator.js';
+import { loadPolicy } from './policy.js';
 import { buildReceipt, compareTraces } from './receipt.js';
 import type {
   BoundaryFinding,
@@ -259,12 +260,16 @@ async function overlayWorkingTreeIntoWorktree(
 export async function verifyDiff(options: VerifyOptions): Promise<VerificationReceipt> {
   const totalStart = Date.now();
   const repoRoot = await getRepoRoot(options.cwd);
+  const policy = loadPolicy(repoRoot);
   const effectiveBaseSha = await resolveEffectiveBase(repoRoot, options.baseRef, options.headRef);
   const headSha = options.headRef ? await assertGitRefExists(repoRoot, options.headRef) : undefined;
 
   const hunks = await getChangedHunks(repoRoot, effectiveBaseSha, headSha);
-  const sourceHunks = hunks.filter((h) => !isTestFile(h.file));
-  const testHunks = hunks.filter((h) => isTestFile(h.file));
+  const filteredHunks = hunks.filter(
+    (h) => !policy.ignorePaths.some((prefix) => h.file.startsWith(prefix))
+  );
+  const sourceHunks = filteredHunks.filter((h) => !isTestFile(h.file));
+  const testHunks = filteredHunks.filter((h) => isTestFile(h.file));
 
   const astStart = Date.now();
   const staticFindings: BoundaryFinding[] = [];
@@ -290,9 +295,9 @@ export async function verifyDiff(options: VerifyOptions): Promise<VerificationRe
       if (headCode !== null) headExistingFiles.push(hunk.file);
     }
 
-    const baseSurface = baseCode !== null ? analyzeSurface(baseLookupPath, baseCode) : null;
-    const headSurface = headCode !== null ? analyzeSurface(hunk.file, headCode) : null;
-    staticFindings.push(...diffSurfaces(hunk.file, baseSurface, headSurface));
+    const baseSurface = baseCode !== null ? analyzeSurface(baseLookupPath, baseCode, policy) : null;
+    const headSurface = headCode !== null ? analyzeSurface(hunk.file, headCode, policy) : null;
+    staticFindings.push(...diffSurfaces(hunk.file, baseSurface, headSurface, policy));
 
     if (!options.skipMutations && headCode !== null) {
       mutationTargets.push(...extractDiffMutationTargets(hunk.file, headCode, hunk.addedLines));
@@ -326,10 +331,13 @@ export async function verifyDiff(options: VerifyOptions): Promise<VerificationRe
         const allChanged = [...sourceHunks, ...testHunks].map((h) => h.file);
         await overlayWorkingTreeIntoWorktree(repoRoot, wt, allChanged);
       }
-      return runTargetedMutations(wt, mutationTargets);
+      return runTargetedMutations(wt, mutationTargets, undefined, policy.maxMutants);
     });
     mutationResults = mutOutcome.results;
     if (mutOutcome.baselineError) diagnostics.push(mutOutcome.baselineError);
+    if (mutOutcome.skippedCount > 0) {
+      diagnostics.push(`Skipped ${mutOutcome.skippedCount} mutant(s) due to maxMutants=${policy.maxMutants}`);
+    }
   }
   const mutationsMs = Date.now() - mutStart;
 

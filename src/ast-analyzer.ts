@@ -1,4 +1,5 @@
 import { parseSync } from 'oxc-parser';
+import { DEFAULT_POLICY, type DevsTracePolicy } from './policy.js';
 import type { BoundaryFinding, MutationTarget, RouteInfo, SurfaceSummary } from './types.js';
 
 interface AstNode {
@@ -171,7 +172,11 @@ function hasTenantKeyInObject(node: unknown): boolean {
  * Analyze a JS/TS source string using Oxc to extract runtime exports, routes, auth checks,
  * ORM tenancy queries, dangerous sinks, and parse errors.
  */
-export function analyzeSurface(filename: string, source: string): SurfaceSummary {
+export function analyzeSurface(
+  filename: string,
+  source: string,
+  policy: DevsTracePolicy = DEFAULT_POLICY
+): SurfaceSummary {
   const parsed = parseSync(filename, source);
   const parseErrors = (parsed.errors ?? []).map((e) => e.message);
   const lineStarts = buildLineStarts(source);
@@ -287,11 +292,19 @@ export function analyzeSurface(filename: string, source: string): SurfaceSummary
           dangerousSinks.push({ sink: calleeName, line });
         }
 
-        if (isMoneyFile && FLOAT_MONEY_CALL_RE.test(calleeName)) {
+        if (policy.noFloatMoney && isMoneyFile && FLOAT_MONEY_CALL_RE.test(calleeName)) {
           invariantViolations.push({
             rule: 'no-float-money',
             line,
             evidence: `Avoid ${calleeName}() for monetary math in ${filename}; use Decimal or integer minor units.`,
+          });
+        }
+
+        if (policy.bannedCalls.includes(calleeName) || policy.bannedCalls.includes(method)) {
+          invariantViolations.push({
+            rule: `banned-call:${calleeName}`,
+            line,
+            evidence: `Call to "${calleeName}" is prohibited by .devstracerc.json policy.`,
           });
         }
       }
@@ -316,7 +329,8 @@ export function analyzeSurface(filename: string, source: string): SurfaceSummary
 export function diffSurfaces(
   file: string,
   baseSurface: SurfaceSummary | null,
-  headSurface: SurfaceSummary | null
+  headSurface: SurfaceSummary | null,
+  policy: DevsTracePolicy = DEFAULT_POLICY
 ): BoundaryFinding[] {
   const findings: BoundaryFinding[] = [];
 
@@ -428,7 +442,10 @@ export function diffSurfaces(
       for (const g of r.guards) siblingGuards.add(g);
     }
     for (const headRoute of headSurface.routes) {
-      if (PUBLIC_ROUTE_RE.test(headRoute.path)) continue;
+      const isPolicyPublic = policy.publicRoutes.some(
+        (p) => headRoute.path === p || headRoute.path.startsWith(p)
+      );
+      if (PUBLIC_ROUTE_RE.test(headRoute.path) || isPolicyPublic) continue;
       const existed = baseSurface.routes.some(
         (r) =>
           r.method === headRoute.method &&
