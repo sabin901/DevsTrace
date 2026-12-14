@@ -5,7 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { analyzeSurface, diffSurfaces, extractDiffMutationTargets } from './ast-analyzer.js';
+import {
+  analyzeSurface,
+  diffSurfaces,
+  extractDiffMutationTargets,
+  resolveCrossFileAuthHelpers,
+} from './ast-analyzer.js';
 import {
   cleanGitEnv,
   getChangedHunks,
@@ -254,6 +259,56 @@ async function overlayWorkingTreeIntoWorktree(
   }
 }
 
+function resolveImportCandidates(fromFile: string, specifier: string): string[] {
+  const base = path.posix.normalize(path.posix.join(path.posix.dirname(fromFile.replace(/\\/g, '/')), specifier));
+  const stripped = base.replace(/\.(js|jsx|mjs|cjs)$/, '');
+  return [
+    base,
+    `${stripped}.ts`,
+    `${stripped}.tsx`,
+    `${stripped}.mts`,
+    `${stripped}.js`,
+    `${stripped}/index.ts`,
+    `${stripped}/index.js`,
+  ];
+}
+
+async function resolveHelpersForRef(
+  repoRoot: string,
+  fromFile: string,
+  source: string,
+  ref?: string
+): Promise<Set<string>> {
+  const cache = new Map<string, string | null>();
+  // Preload relative imports synchronously via a small two-step lookup
+  const candidatesBySpec = new Map<string, { path: string; content: string } | null>();
+  const importRegex = /from\s+['"](\.[^'"]+)['"]/g;
+  let m: RegExpExecArray | null;
+  while ((m = importRegex.exec(source)) !== null) {
+    const spec = m[1];
+    if (candidatesBySpec.has(spec)) continue;
+    let loaded: { path: string; content: string } | null = null;
+    for (const cand of resolveImportCandidates(fromFile, spec)) {
+      let content = cache.get(cand);
+      if (content === undefined) {
+        if (ref) {
+          content = await readFileAtRef(repoRoot, ref, cand);
+        } else {
+          const abs = path.join(repoRoot, cand);
+          content = fs.existsSync(abs) && !fs.lstatSync(abs).isSymbolicLink() ? fs.readFileSync(abs, 'utf8') : null;
+        }
+        cache.set(cand, content);
+      }
+      if (content !== null) {
+        loaded = { path: cand, content };
+        break;
+      }
+    }
+    candidatesBySpec.set(spec, loaded);
+  }
+  return resolveCrossFileAuthHelpers(fromFile, source, (spec) => candidatesBySpec.get(spec) ?? null);
+}
+
 /**
  * Run full deterministic behavioral verification on a git diff (async, isolated, never mutating live cwd).
  */
@@ -295,8 +350,13 @@ export async function verifyDiff(options: VerifyOptions): Promise<VerificationRe
       if (headCode !== null) headExistingFiles.push(hunk.file);
     }
 
-    const baseSurface = baseCode !== null ? analyzeSurface(baseLookupPath, baseCode, policy) : null;
-    const headSurface = headCode !== null ? analyzeSurface(hunk.file, headCode, policy) : null;
+    const baseHelpers =
+      baseCode !== null ? await resolveHelpersForRef(repoRoot, baseLookupPath, baseCode, effectiveBaseSha) : undefined;
+    const headHelpers =
+      headCode !== null ? await resolveHelpersForRef(repoRoot, hunk.file, headCode, headSha) : undefined;
+
+    const baseSurface = baseCode !== null ? analyzeSurface(baseLookupPath, baseCode, policy, baseHelpers) : null;
+    const headSurface = headCode !== null ? analyzeSurface(hunk.file, headCode, policy, headHelpers) : null;
     staticFindings.push(...diffSurfaces(hunk.file, baseSurface, headSurface, policy));
 
     if (!options.skipMutations && headCode !== null) {

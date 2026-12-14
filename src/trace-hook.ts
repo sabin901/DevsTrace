@@ -44,17 +44,42 @@ export function endTestTrace(): void {
   activeTestName = null;
 }
 
+export function normalizeSqlTemplate(sql: string): string {
+  return sql
+    .replace(/'[^']*'/g, '?')
+    .replace(/\b\d+(\.\d+)?\b/g, '?')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function parseSqlSummary(event: SqlEvent): { operation: string; table: string } {
   if (event.operation && event.table) {
     return { operation: event.operation.toUpperCase(), table: event.table };
   }
-  const sql = (event.query ?? event.text ?? event.sql ?? '').trim();
+  const sql = normalizeSqlTemplate(event.query ?? event.text ?? event.sql ?? '');
   const opMatch = /^(SELECT|INSERT|UPDATE|DELETE)\b/i.exec(sql);
   const tableMatch = /\b(?:FROM|INTO|UPDATE|JOIN)\s+[`"']?([a-zA-Z0-9_.]+)[`"']?/i.exec(sql);
   return {
     operation: opMatch ? opMatch[1].toUpperCase() : 'QUERY',
     table: tableMatch ? tableMatch[1] : 'unknown',
   };
+}
+
+/**
+ * Wrap any raw SQL client (`pg.Pool`, `better-sqlite3`, custom query runner) with zero-dependency
+ * `devstrace:sql` diagnostics_channel publishing.
+ */
+export function instrumentSqlClient<T extends { query?: (...args: any[]) => any }>(client: T): T {
+  if (!client || typeof client.query !== 'function') return client;
+  const origQuery = client.query.bind(client);
+  const chan = diagnosticsChannel.channel('devstrace:sql');
+  client.query = ((...args: unknown[]) => {
+    const first = args[0];
+    const text = typeof first === 'string' ? first : (first as { text?: string })?.text;
+    if (text) chan.publish({ text });
+    return origQuery(...args);
+  }) as T['query'];
+  return client;
 }
 
 function recordHttp(method: string, origin: string, path: string): void {

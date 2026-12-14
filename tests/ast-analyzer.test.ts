@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { analyzeSurface, diffSurfaces, extractDiffMutationTargets } from '../src/ast-analyzer.js';
+import {
+  analyzeSurface,
+  diffSurfaces,
+  extractDiffMutationTargets,
+  resolveCrossFileAuthHelpers,
+} from '../src/ast-analyzer.js';
 
 describe('ast-analyzer (Oxc)', () => {
   it('detects dropped auth guard and ignores public /health sibling routes', () => {
@@ -94,5 +99,23 @@ describe('ast-analyzer (Oxc)', () => {
       analyzeSurface('src/billing.ts', headCode)
     );
     expect(findings.some((f) => f.code === 'AST_RULE_VIOLATION' && f.message.includes('no-float-money'))).toBe(true);
+  });
+
+  it('resolves cross-file auth helper imports and flags when a custom-named helper is dropped', () => {
+    const helperCode = `export function gatekeeper(req: any) { if (!req.orgId) throw new Error('Forbidden'); }`;
+    const baseCode = `import { gatekeeper } from './gate.js';\nexport function reg(app: any) { app.get('/api/data', gatekeeper, () => 1); }`;
+    const headCode = `import { gatekeeper } from './gate.js';\nexport function reg(app: any) { app.get('/api/data', () => 1); }`;
+
+    const helpers = resolveCrossFileAuthHelpers('routes.ts', baseCode, (spec) =>
+      spec === './gate.js' ? { path: 'gate.ts', content: helperCode } : null
+    );
+    expect(helpers.has('gatekeeper')).toBe(true);
+
+    const findings = diffSurfaces(
+      'routes.ts',
+      analyzeSurface('routes.ts', baseCode, undefined, helpers),
+      analyzeSurface('routes.ts', headCode, undefined, helpers)
+    );
+    expect(findings.some((f) => f.code === 'AUTH_GUARD_DROPPED' && f.message.includes('gatekeeper'))).toBe(true);
   });
 });

@@ -127,25 +127,27 @@ function isInsideLogCall(ancestors: AstNode[]): boolean {
   return false;
 }
 
-function extractMiddlewareGuards(args: AstNode[]): string[] {
+function isAuthNameOrResolved(name: string, resolvedAuthHelpers?: Set<string>): boolean {
+  return AUTH_IDENT_PATTERN.test(name) || Boolean(resolvedAuthHelpers?.has(name));
+}
+
+function extractMiddlewareGuards(args: AstNode[], resolvedAuthHelpers?: Set<string>): string[] {
   const guards = new Set<string>();
-  // Inspect non-inline-handler middleware arguments (e.g. `requireAuth, requireOrg` before `(req, res) => ...`)
   for (const arg of args) {
     const unwrapped = unwrapNode(arg);
     if (!unwrapped) continue;
     const isInlineHandler =
       unwrapped.type === 'ArrowFunctionExpression' || unwrapped.type === 'FunctionExpression';
     if (isInlineHandler) {
-      // Only check explicit auth calls inside inline handler, not arbitrary local variable names
       walkAst(unwrapped, (n) => {
         if (n.type === 'CallExpression') {
           const name = getCalleeName(n.callee);
-          if (name && AUTH_IDENT_PATTERN.test(name)) guards.add(name);
+          if (name && isAuthNameOrResolved(name, resolvedAuthHelpers)) guards.add(name);
         }
       });
     } else {
       walkAst(unwrapped, (n) => {
-        if (n.type === 'Identifier' && typeof n.name === 'string' && AUTH_IDENT_PATTERN.test(n.name)) {
+        if (n.type === 'Identifier' && typeof n.name === 'string' && isAuthNameOrResolved(n.name, resolvedAuthHelpers)) {
           guards.add(n.name);
         }
       });
@@ -172,10 +174,73 @@ function hasTenantKeyInObject(node: unknown): boolean {
  * Analyze a JS/TS source string using Oxc to extract runtime exports, routes, auth checks,
  * ORM tenancy queries, dangerous sinks, and parse errors.
  */
+/**
+ * Resolve local relative imports (e.g. `./helpers.js`) and detect exported functions
+ * that enforce auth/tenancy checks or throw 401/403 guards, enabling cross-file guard tracking.
+ */
+export function resolveCrossFileAuthHelpers(
+  filename: string,
+  source: string,
+  readRelativeFile: (specifier: string) => { path: string; content: string } | null
+): Set<string> {
+  const resolved = new Set<string>();
+  const parsed = parseSync(filename, source);
+  if (parsed.errors && parsed.errors.length > 0) return resolved;
+
+  const importsBySpec = new Map<string, Array<{ imported: string; local: string }>>();
+  walkAst(parsed.program, (node) => {
+    if (node.type !== 'ImportDeclaration') return;
+    const src = node.source as AstNode | undefined;
+    if (typeof src?.value !== 'string' || !src.value.startsWith('.')) return;
+    const list: Array<{ imported: string; local: string }> = [];
+    if (Array.isArray(node.specifiers)) {
+      for (const s of node.specifiers as AstNode[]) {
+        const localName = (s.local as AstNode | undefined)?.name;
+        const importedName = (s.imported as AstNode | undefined)?.name ?? localName;
+        if (typeof localName === 'string' && typeof importedName === 'string') {
+          list.push({ imported: importedName, local: localName });
+        }
+      }
+    }
+    if (list.length > 0) importsBySpec.set(src.value, list);
+  });
+
+  for (const [specifier, pairs] of importsBySpec.entries()) {
+    const target = readRelativeFile(specifier);
+    if (!target) continue;
+    const helperAst = parseSync(target.path, target.content);
+    if (helperAst.errors && helperAst.errors.length > 0) continue;
+
+    for (const { imported, local } of pairs) {
+      let enforcesAuth = false;
+      walkAst(helperAst.program, (node) => {
+        if (node.type === 'ExportNamedDeclaration') {
+          const decl = node.declaration as AstNode | undefined;
+          const declName = (decl?.id as AstNode | undefined)?.name;
+          if (declName === imported) {
+            walkAst(decl, (inner) => {
+              if (inner.type === 'Identifier' && typeof inner.name === 'string' && AUTH_IDENT_PATTERN.test(inner.name)) {
+                enforcesAuth = true;
+              }
+              if (inner.type === 'ThrowStatement') {
+                enforcesAuth = true;
+              }
+            });
+          }
+        }
+      });
+      if (enforcesAuth) resolved.add(local);
+    }
+  }
+
+  return resolved;
+}
+
 export function analyzeSurface(
   filename: string,
   source: string,
-  policy: DevsTracePolicy = DEFAULT_POLICY
+  policy: DevsTracePolicy = DEFAULT_POLICY,
+  resolvedAuthHelpers?: Set<string>
 ): SurfaceSummary {
   const parsed = parseSync(filename, source);
   const parseErrors = (parsed.errors ?? []).map((e) => e.message);
@@ -207,7 +272,7 @@ export function analyzeSurface(
             walkAst(decl, (fnNode) => {
               if (fnNode.type === 'CallExpression') {
                 const cname = getCalleeName(fnNode.callee);
-                if (cname && AUTH_IDENT_PATTERN.test(cname)) guards.add(cname);
+                if (cname && isAuthNameOrResolved(cname, resolvedAuthHelpers)) guards.add(cname);
               }
             });
             handlerAuthMap[id.name] = Array.from(guards);
@@ -235,7 +300,7 @@ export function analyzeSurface(
     if (node.type === 'MethodDefinition' && Array.isArray(node.decorators) && node.decorators.length > 0) {
       const key = node.key as AstNode | undefined;
       const methodName = typeof key?.name === 'string' ? key.name : `method@${line}`;
-      const guards = extractMiddlewareGuards(node.decorators as AstNode[]);
+      const guards = extractMiddlewareGuards(node.decorators as AstNode[], resolvedAuthHelpers);
       if (guards.length > 0 || (node.decorators as AstNode[]).some((d) => /^(Get|Post|Put|Patch|Delete)$/i.test(getCalleeName((d as AstNode).expression) ?? ''))) {
         handlerAuthMap[methodName] = guards;
       }
@@ -253,7 +318,7 @@ export function analyzeSurface(
 
         // `router.use(requireAuth)` or `app.use('/api', requireAuth)`
         if (lowerMethod === 'use' && args.length >= 1) {
-          for (const g of extractMiddlewareGuards(args)) {
+          for (const g of extractMiddlewareGuards(args, resolvedAuthHelpers)) {
             fileUseGuards.add(g);
             authChecksSet.add(g);
           }
@@ -268,7 +333,7 @@ export function analyzeSurface(
           args[0].value.startsWith('/')
         ) {
           const routePath = args[0].value;
-          const guards = extractMiddlewareGuards(args.slice(1));
+          const guards = extractMiddlewareGuards(args.slice(1), resolvedAuthHelpers);
           for (const fg of fileUseGuards) {
             if (!guards.includes(fg)) guards.push(fg);
           }
@@ -284,7 +349,7 @@ export function analyzeSurface(
           });
         }
 
-        if (AUTH_IDENT_PATTERN.test(calleeName)) {
+        if (isAuthNameOrResolved(calleeName, resolvedAuthHelpers)) {
           authChecksSet.add(calleeName);
         }
 

@@ -48,6 +48,59 @@ describe('mutator & mcp safety', () => {
     }
   });
 
+  it('runs multiple mutants across bounded parallel workers and restores files cleanly', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devstrace-par-'));
+    const file = path.join(dir, 'calc.ts');
+    const original = 'export function f(a: number, b: number) { return a > 0 && b < 10; }\n';
+    fs.writeFileSync(file, original, 'utf8');
+
+    const targets: MutationTarget[] = [
+      {
+        id: '1',
+        file: 'calc.ts',
+        line: 1,
+        start: original.indexOf('>'),
+        end: original.indexOf('>') + 1,
+        kind: 'boundary',
+        originalText: 'a > 0',
+        mutatedText: '>=',
+        displayMutatedText: 'a >= 0',
+        description: 'flip >',
+      },
+      {
+        id: '2',
+        file: 'calc.ts',
+        line: 1,
+        start: original.indexOf('<'),
+        end: original.indexOf('<') + 1,
+        kind: 'boundary',
+        originalText: 'b < 10',
+        mutatedText: '<=',
+        displayMutatedText: 'b <= 10',
+        description: 'flip <',
+      },
+    ];
+
+    try {
+      let runIdx = 0;
+      const out = await runTargetedMutations(
+        dir,
+        targets,
+        async () => {
+          runIdx += 1;
+          return runIdx === 1 ? { status: 'passed', durationMs: 2 } : { status: 'failed', durationMs: 2 };
+        },
+        10,
+        2
+      );
+      expect(out.results).toHaveLength(2);
+      expect(out.results.every((r) => r.status === 'killed')).toBe(true);
+      expect(fs.readFileSync(file, 'utf8')).toBe(original);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('enforces workspace allowlist in MCP validateWorkspacePath and initializes McpServer', () => {
     const cwd = process.cwd();
     expect(validateWorkspacePath(cwd, cwd)).toBe(fs.realpathSync(cwd));

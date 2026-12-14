@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { cleanGitEnv } from './git.js';
@@ -144,15 +145,35 @@ export function applySpanPatch(source: string, target: MutationTarget): string {
   return `${source.slice(0, target.start)}${target.mutatedText}${source.slice(target.end)}`;
 }
 
+function createWorkerCopy(sourceDir: string): string {
+  const workerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devstrace-mutw-'));
+  for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
+    if (entry.name === '.git') continue;
+    const src = path.join(sourceDir, entry.name);
+    const dst = path.join(workerDir, entry.name);
+    if (entry.name === 'node_modules') {
+      const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+      fs.symlinkSync(fs.realpathSync(src), dst, linkType);
+    } else if (entry.isDirectory()) {
+      fs.cpSync(src, dst, { recursive: true });
+    } else if (entry.isFile()) {
+      fs.copyFileSync(src, dst);
+    }
+  }
+  return workerDir;
+}
+
 /**
  * Run targeted guard/boundary mutations safely inside an isolated workspace directory (`isolatedCwd`),
- * verifying an unmutated baseline first and capping execution at `maxMutants`.
+ * verifying an unmutated baseline first, running bounded parallel workers when >1 mutant exists,
+ * and capping execution at `maxMutants`.
  */
 export async function runTargetedMutations(
   isolatedCwd: string,
   targets: MutationTarget[],
   runTests: AsyncTestRunnerFn = runVitestRelated,
-  maxMutants = 25
+  maxMutants = 25,
+  concurrency = Math.min(4, Math.max(1, os.cpus().length))
 ): Promise<{ results: MutationResult[]; baselineError?: string; skippedCount: number }> {
   if (targets.length === 0) return { results: [], skippedCount: 0 };
 
@@ -178,46 +199,71 @@ export async function runTargetedMutations(
     };
   }
 
-  const results: MutationResult[] = [];
-  const targetsByFile = new Map<string, MutationTarget[]>();
-  for (const t of activeTargets) {
-    const list = targetsByFile.get(t.file) ?? [];
-    list.push(t);
-    targetsByFile.set(t.file, list);
+  const results: MutationResult[] = new Array(activeTargets.length);
+  const originals = new Map<string, string>();
+  for (const relFile of uniqueFiles) {
+    const abs = path.join(isolatedCwd, relFile);
+    if (fs.existsSync(abs)) originals.set(relFile, fs.readFileSync(abs, 'utf8'));
   }
 
-  for (const [relFile, fileTargets] of targetsByFile.entries()) {
-    const absFile = path.join(isolatedCwd, relFile);
-    if (!fs.existsSync(absFile)) continue;
-    const original = fs.readFileSync(absFile, 'utf8');
+  const workerCount = activeTargets.length <= 1 ? 1 : Math.min(concurrency, activeTargets.length);
+  let nextIdx = 0;
 
-    for (const target of fileTargets) {
+  const runWorker = async (workerDir: string): Promise<void> => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= activeTargets.length) return;
+      const target = activeTargets[idx];
+      const original = originals.get(target.file);
+      if (original === undefined) {
+        results[idx] = { target, status: 'error', durationMs: 0, reason: `File not found: ${target.file}` };
+        continue;
+      }
+
+      const absFile = path.join(workerDir, target.file);
       const started = Date.now();
       const patched = applySpanPatch(original, target);
       try {
         fs.writeFileSync(absFile, patched, 'utf8');
-        const outcome = await runTests(isolatedCwd, [relFile]);
+        const outcome = await runTests(workerDir, [target.file]);
         const status: MutationResult['status'] =
           outcome.status === 'passed'
             ? 'survived'
             : outcome.status === 'failed'
               ? 'killed'
               : outcome.status;
-        results.push({
+        results[idx] = {
           target,
           status,
           durationMs: Date.now() - started,
           reason: outcome.reason,
-        });
+        };
       } catch (err: unknown) {
-        results.push({
+        results[idx] = {
           target,
           status: 'error',
           durationMs: Date.now() - started,
           reason: err instanceof Error ? err.message : String(err),
-        });
+        };
       } finally {
         fs.writeFileSync(absFile, original, 'utf8');
+      }
+    }
+  };
+
+  if (workerCount === 1) {
+    await runWorker(isolatedCwd);
+  } else {
+    const workerDirs = Array.from({ length: workerCount }, () => createWorkerCopy(isolatedCwd));
+    try {
+      await Promise.all(workerDirs.map((dir) => runWorker(dir)));
+    } finally {
+      for (const dir of workerDirs) {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+        } catch {
+          // ignore cleanup error
+        }
       }
     }
   }
@@ -231,5 +277,5 @@ export async function runTargetedMutations(
     });
   }
 
-  return { results, skippedCount: overflowTargets.length };
+  return { results: results.filter(Boolean), skippedCount: overflowTargets.length };
 }
